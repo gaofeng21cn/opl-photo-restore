@@ -80,13 +80,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     fleet_parser = subparsers.add_parser(
         "fleet-restore",
-        help="通过 OPL Image Lab / Fleet ComfyUI 节点运行 Qwen-Image-Edit / FLUX.1-Kontext 强身份保持老照片修复",
+        help="通过 OPL Fleet (photo.restore) 算力租约与 ComfyUI 节点运行强身份保持老照片修复",
     )
     fleet_parser.add_argument("input", type=Path, help="输入照片路径")
     fleet_parser.add_argument("output", type=Path, help="输出根目录")
     fleet_parser.add_argument("--profile", choices=("qwen-image-edit", "flux-kontext"), default="qwen-image-edit")
     fleet_parser.add_argument("--colorize", action="store_true", help="同时执行自然上色")
-    fleet_parser.add_argument("--comfy-url", default=None, help="OPL Image Lab / Fleet ComfyUI 地址")
+    fleet_parser.add_argument("--comfy-url", default=None, help="本地地址或 auto（默认经 opl-fleet cap 动态选卡）")
+    fleet_parser.add_argument("--capability", default="photo.restore", help="逻辑能力别名（默认 photo.restore）")
+    fleet_parser.add_argument("--node", default="auto", help="目标节点或 auto 容灾选卡")
+    fleet_parser.add_argument("--on-busy", choices=("failover", "wait", "reject"), default="failover", help="共享卡忙时策略")
+    fleet_parser.add_argument("--allow-wake", action="store_true", help="允许按需唤醒 S4 休眠 GPU 节点")
     fleet_parser.add_argument("--dry-run", action="store_true", help="仅生成可审阅的修复任务清单与原图回执，不发起远端推理")
     fleet_parser.add_argument("--json", action="store_true")
 
@@ -138,6 +142,10 @@ def main(argv: list[str] | None = None) -> int:
                 profile=args.profile,
                 colorize=args.colorize,
                 comfy_url=args.comfy_url,
+                capability=args.capability,
+                node=args.node,
+                on_busy=args.on_busy,
+                allow_wake=args.allow_wake,
                 dry_run=args.dry_run,
             )
             print(json.dumps(result_document(result), ensure_ascii=False) if args.json else result.pipeline_dir)
