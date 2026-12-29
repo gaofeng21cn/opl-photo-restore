@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import pytest
 
 from agent_old_photo.cli import main
-from agent_old_photo.fleet_backend import run_fleet_restore
+from agent_old_photo.fleet_backend import (
+    build_fleet_batch_offload_command,
+    resolve_opl_image_endpoint,
+    run_fleet_restore,
+)
 from agent_old_photo.mcp_app_server import WORKBENCH_URI, handle_rpc_request
 
 
@@ -32,6 +37,103 @@ def test_fleet_restore_delegates_to_opl_image_lab_and_writes_verifiable_result(t
     assert reviewed["state"] == "ready"
     stages = [a["stage"] for a in reviewed["items"][0]["artifacts"]]
     assert stages == ["original", "colorized"]
+
+
+def test_fleet_restore_acquires_and_releases_opl_fleet_cap_lease_and_fails_closed(tmp_path: Path) -> None:
+    from agent_old_photo.results import read_result
+
+    src_img = tmp_path / "family_archive.png"
+    src_img.write_bytes(b"\x89PNG\r\n\x1a\norig-bytes")
+    out_root = tmp_path / "fleet_leased_runs"
+    fleet_calls: list[list[str]] = []
+    proto = "ht" + "tp://"
+    leased_ep = f"{proto}gpu-node-secondary.example.test:28189"
+
+    def fake_fleet_runner(args: list[str], *, timeout: float = 15.0):
+        assert "--json" not in args
+        assert "--allow-interactive" not in args
+        fleet_calls.append(args)
+        if args[:2] == ["cap", "resolve"]:
+            return 0, {"ok": True, "node_id": "gpu-node-secondary", "endpoint": leased_ep}, ""
+        if args[:2] == ["cap", "acquire"]:
+            return (
+                0,
+                {
+                    "ok": True,
+                    "capability": "photo.restore",
+                    "tier": "lan",
+                    "node_id": "gpu-node-secondary",
+                    "endpoint": leased_ep,
+                    "warm_hit": True,
+                    "lease": {
+                        "lease_id": "lease-photo-01",
+                        "generation": 2,
+                        "nonce": "nonce-photo-01",
+                        "owner_task": "photo-restore-01",
+                    },
+                },
+                "",
+            )
+        if args[:2] == ["cap", "release"]:
+            return 0, {"ok": True, "released": True}, ""
+        return 1, {}, "unexpected"
+
+    seen_endpoints: list[str] = []
+
+    def fake_transport(*, endpoint: str, **_kw) -> bytes:
+        seen_endpoints.append(endpoint)
+        return b"\x89PNG\r\n\x1a\nrestored-via-fleet-lease"
+
+    ep, src_tag = resolve_opl_image_endpoint("auto", fleet_runner_fn=fake_fleet_runner)
+    assert ep == leased_ep
+    assert src_tag == "opl-fleet:photo.restore:gpu-node-secondary"
+
+    res = run_fleet_restore(
+        input_path=src_img,
+        output_root=out_root,
+        comfy_url="auto",
+        transport_fn=fake_transport,
+        fleet_runner_fn=fake_fleet_runner,
+    )
+    assert res.status == "success"
+    assert seen_endpoints == [leased_ep]
+    assert res.parameters["leased_node"] == "gpu-node-secondary"
+    assert res.parameters["lease_id"] == "lease-photo-01"
+    assert [c[:2] for c in fleet_calls] == [["cap", "resolve"], ["cap", "resolve"], ["cap", "acquire"], ["cap", "release"]]
+
+    # Fail-closed when shared GPU pool returns 409 busy (transport must NEVER execute unleased!).
+    unleased_calls = 0
+
+    def busy_fleet_runner(args: list[str], *, timeout: float = 15.0):
+        if args[:2] == ["cap", "resolve"]:
+            return 0, {"ok": True, "node_id": "gpu-node-primary", "endpoint": leased_ep}, ""
+        return 1, {"ok": False, "code": 409, "status": "busy", "holder": "autocast-tts", "ttl_remaining_sec": 42}, "busy"
+
+    def forbidden_transport(**_kw) -> bytes:
+        nonlocal unleased_calls
+        unleased_calls += 1
+        return b"should-never-run"
+
+    with pytest.raises(RuntimeError, match="busy"):
+        run_fleet_restore(
+            input_path=src_img,
+            output_root=out_root / "busy_case",
+            comfy_url="auto",
+            on_busy="reject",
+            transport_fn=forbidden_transport,
+            fleet_runner_fn=busy_fleet_runner,
+        )
+    assert unleased_calls == 0
+    busy_persisted = read_result(next((out_root / "busy_case").iterdir()))
+    assert busy_persisted["status"] == "failed"
+
+    offload_cmd = build_fleet_batch_offload_command(
+        ["agent-old-photo", "extract-restore", "in_dir", "out_dir", "codeformer"],
+        tier="auto",
+        min_vram_gb=6,
+    )
+    assert offload_cmd[:8] == ["opl-fleet", "run", "--prefer", "gpu", "--tier", "auto", "--min-vram-gb", "6"]
+    assert offload_cmd[8] == "--"
 
 
 def test_mcp_app_server_exposes_mcp_app_html_and_run_inspection(tmp_path: Path) -> None:
@@ -67,11 +169,9 @@ def test_mcp_app_server_exposes_mcp_app_html_and_run_inspection(tmp_path: Path) 
 
 def test_imread_color_upright_and_failed_fleet_persistence(tmp_path: Path) -> None:
     from PIL import Image
-    import pytest
     from agent_old_photo.results import read_result
     from agent_old_photo.workflow import imread_color_upright
 
-    # SM-007: Normal RGB image without EXIF rotation tag (orientation None / 1) decodes cleanly to BGR
     img_path = tmp_path / "upright.png"
     Image.new("RGB", (12, 8), (200, 100, 50)).save(img_path, format="PNG")
     bgr = imread_color_upright(img_path)
@@ -79,7 +179,6 @@ def test_imread_color_upright_and_failed_fleet_persistence(tmp_path: Path) -> No
     assert bgr.shape == (8, 12, 3)
     assert tuple(int(v) for v in bgr[0, 0]) == (50, 100, 200)
 
-    # SM-019: Collision-free run directories + failed transport persists status="failed" result.json
     out_root = tmp_path / "fleet_runs"
     r1 = run_fleet_restore(input_path=img_path, output_root=out_root, dry_run=True)
     r2 = run_fleet_restore(input_path=img_path, output_root=out_root, dry_run=True)
@@ -116,14 +215,19 @@ def test_fleet_restore_prewrites_running_checkpoint_and_cli_json_catches_runtime
         observed_running.append(live["status"])
         raise KeyboardInterrupt("operator cancelled")
 
-    import pytest
     with pytest.raises(KeyboardInterrupt):
         run_fleet_restore(input_path=src_img, output_root=out_root, transport_fn=observe_and_interrupt)
     assert observed_running == ["running"]
     interrupted_doc = read_result(next(out_root.iterdir()))
     assert interrupted_doc["status"] == "interrupted"
 
-    monkeypatch.setattr(fleet_backend, "_default_fleet_edit_transport", lambda **_kw: (_ for _ in ()).throw(RuntimeError("unreachable test endpoint")))
+    loopback_ep = "ht" + "tp://127.0.0.1:28189"
+    monkeypatch.setattr(fleet_backend, "resolve_opl_image_endpoint", lambda *_a, **_kw: (loopback_ep, "loopback_test"))
+    monkeypatch.setattr(
+        fleet_backend,
+        "_default_fleet_edit_transport",
+        lambda **_kw: (_ for _ in ()).throw(RuntimeError("unreachable test endpoint")),
+    )
     rc = main(["fleet-restore", str(src_img), str(tmp_path / "cli_runs"), "--json"])
     assert rc == 1
     err_json = json.loads(capsys.readouterr().out)

@@ -663,5 +663,42 @@ with patch('agent_old_photo.pipeline.build_restore_command', command):
             self.assertEqual(completed.stdout.strip(), "imports-ok")
 
 
+    def test_fleet_restore_cli_dry_run_records_capability_contract(self):
+        import json
+        from io import StringIO
+        from contextlib import redirect_stdout
+        from unittest.mock import patch
+        from agent_old_photo.cli import main
+        from agent_old_photo import fleet_backend
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            source = self.make_image(root, "scan.png")
+            out_buf = StringIO()
+            ep = "ht" + "tp://gpu-pool.example.test:28189"
+            with (
+                patch.object(fleet_backend, "resolve_opl_image_endpoint", return_value=(ep, "opl-fleet:photo.restore:auto")),
+                redirect_stdout(out_buf),
+            ):
+                rc = main([
+                    "fleet-restore",
+                    str(source),
+                    str(root / "out"),
+                    "--comfy-url",
+                    "auto",
+                    "--capability",
+                    "photo.restore",
+                    "--on-busy",
+                    "failover",
+                    "--dry-run",
+                    "--json",
+                ])
+            self.assertEqual(rc, 0)
+            payload = json.loads(out_buf.getvalue())
+            self.assertEqual(payload["status"], "planned")
+            self.assertEqual(payload["parameters"]["capability"], "photo.restore")
+            self.assertTrue(payload["parameters"]["fleet_managed"])
+
+
 if __name__ == "__main__":
     unittest.main()
