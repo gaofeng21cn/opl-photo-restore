@@ -144,6 +144,31 @@ def is_fleet_managed_target(
     return bool(host and host not in _LOOPBACK_HOSTS)
 
 
+def emit_legacy_runner_direct_gpu_warning(
+    runner_name: str,
+    *,
+    env: dict[str, str] | None = None,
+    stream: Any | None = None,
+) -> bool:
+    """Warn when a legacy direct GPU runner (`restore_runner.py` / `colorize_runner.py`) is invoked outside OPL Fleet."""
+    resolved_env = os.environ if env is None else env
+    if (
+        resolved_env.get("OPL_FLEET_LEASE_ID", "").strip()
+        or resolved_env.get("OPL_PHOTO_RESTORE_MANAGED", "").strip() == "1"
+    ):
+        return False
+    out = sys.stderr if stream is None else stream
+    msg = (
+        f"[opl-photo-restore] WARNING: Direct execution of legacy `{runner_name}` bypasses OPL Fleet GPU lease "
+        "arbitration. Prefer `python -m agent_old_photo fleet-restore` or `opl-fleet run --prefer gpu -- ...` "
+        "to prevent VRAM contention.\n"
+    )
+    out.write(msg)
+    if hasattr(out, "flush"):
+        out.flush()
+    return True
+
+
 def acquire_photo_restore_capability(
     task_id: str,
     *,
@@ -171,13 +196,15 @@ def acquire_photo_restore_capability(
         str(int(ttl_seconds)),
         "--owner-task",
         owner_task,
+        "--owner-pid",
+        str(os.getpid()),
         "--include-on-demand",
     ]
     if allow_wake:
         cmd.append("--allow-wake")
 
     caller = runner_fn or _run_fleet_native
-    rc, payload, err_txt = caller(cmd, timeout=55.0 if allow_wake else 15.0)
+    rc, payload, err_txt = caller(cmd, timeout=110.0 if allow_wake else 15.0)
     if rc == 127:
         raise RuntimeError(
             "opl-fleet arbiter is unavailable; refusing unleased direct access to shared GPU nodes."

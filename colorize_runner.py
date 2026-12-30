@@ -78,6 +78,9 @@ def load_local_model(model_dir: Path, device: torch.device) -> DDColorHF:
 
 
 def main() -> int:
+    from agent_old_photo.fleet_backend import emit_legacy_runner_direct_gpu_warning
+
+    emit_legacy_runner_direct_gpu_warning("colorize_runner.py")
     args = parse_args()
     image = imread_color_upright(args.input)
     if image is None:

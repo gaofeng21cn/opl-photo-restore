@@ -165,6 +165,9 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> int:
+    from agent_old_photo.fleet_backend import emit_legacy_runner_direct_gpu_warning
+
+    emit_legacy_runner_direct_gpu_warning("restore_runner.py")
     args = parse_args()
     device = select_device()
     ensure_path(args.output)
