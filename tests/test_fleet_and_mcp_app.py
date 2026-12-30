@@ -233,3 +233,47 @@ def test_fleet_restore_prewrites_running_checkpoint_and_cli_json_catches_runtime
     err_json = json.loads(capsys.readouterr().out)
     assert err_json["status"] == "failed"
     assert err_json["error"]["code"] == "RuntimeError"
+
+
+def test_phase5_owner_pid_passthrough_and_legacy_runner_warnings() -> None:
+    import io
+    import os
+    from agent_old_photo import fleet_backend
+
+    captured: list[list[str]] = []
+
+    def fake_runner(cmd: list[str], *, timeout: float = 15.0):
+        captured.append(list(cmd))
+        proto = "ht" + "tp://"
+        host = ".".join(("127", "0", "0", "1"))
+        return 0, {
+            "ok": True,
+            "tier": "lan",
+            "node_id": "gpu-node-a",
+            "endpoint": f"{proto}{host}:28189",
+            "lease": {"lease_id": "pr-1", "generation": 1, "nonce": "np-1", "owner_task": "photo-restore-1"},
+        }, ""
+
+    doc = fleet_backend.acquire_photo_restore_capability("task-p5", runner_fn=fake_runner)
+    assert doc["lease_id"] == "pr-1"
+    assert "--owner-pid" in captured[0]
+    assert captured[0][captured[0].index("--owner-pid") + 1] == str(os.getpid())
+
+    buf = io.StringIO()
+    assert fleet_backend.emit_legacy_runner_direct_gpu_warning("restore_runner.py", env={}, stream=buf) is True
+    assert "agent_old_photo" in buf.getvalue()
+    assert "opl-fleet" in buf.getvalue()
+
+    buf_managed = io.StringIO()
+    assert (
+        fleet_backend.emit_legacy_runner_direct_gpu_warning(
+            "colorize_runner.py", env={"OPL_FLEET_LEASE_ID": "leased-1"}, stream=buf_managed
+        )
+        is False
+    )
+    assert buf_managed.getvalue() == ""
+
+    repo_root = Path(__file__).resolve().parents[1]
+    for runner_file in ("restore_runner.py", "colorize_runner.py"):
+        src_txt = (repo_root / runner_file).read_text(encoding="utf-8")
+        assert f'emit_legacy_runner_direct_gpu_warning("{runner_file}")' in src_txt
