@@ -76,11 +76,26 @@ WORKBENCH_HTML = """<!doctype html>
     input { flex: 1; min-width: 220px; height: 32px; border-radius: 8px; border: 1px solid var(--opl-border); background: var(--opl-bg-subtle); color: var(--opl-ink-primary); padding: 0 10px; font: 12.5px var(--opl-font-sans); }
     .btn { appearance: none; height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--opl-border); background: var(--opl-bg-surface); color: var(--opl-ink-primary); font: 580 12px var(--opl-font-sans); cursor: pointer; }
     .btn:hover { background: var(--opl-bg-subtle); border-color: var(--opl-border-strong); }
+    .btn[aria-pressed="true"] { border-color: var(--opl-accent-border); background: var(--opl-accent-soft); color: var(--opl-accent); }
     .btn-accent { background: var(--opl-accent); color: #fff; border-color: transparent; }
+    .btn:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--opl-accent); outline-offset: 2px; }
+    select { height: 30px; border-radius: 8px; border: 1px solid var(--opl-border); background: var(--opl-bg-subtle); color: var(--opl-ink-primary); padding: 0 8px; font: 12px var(--opl-font-sans); }
+    .curtain-panel { margin-top: 12px; padding: 12px; border: 1px solid var(--opl-border); border-radius: 10px; background: #0d1015; color: #e5e7eb; display: grid; gap: 10px; }
+    .curtain-panel[hidden] { display: none !important; }
+    .curtain-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .curtain-stage { position: relative; width: 100%; max-height: 360px; border-radius: 8px; overflow: hidden; background: #08090c; user-select: none; touch-action: none; cursor: ew-resize; }
+    .curtain-stage.is-zoomed { overflow: auto; cursor: zoom-out; }
+    .curtain-stage img { display: block; width: 100%; height: 320px; object-fit: contain; pointer-events: none; }
+    .curtain-stage.is-zoomed img { width: 180%; height: auto; max-height: none; }
+    .curtain-after { position: absolute; inset: 0; clip-path: inset(0 0 0 50%); }
+    .curtain-line { position: absolute; top: 0; bottom: 0; left: 50%; width: 2px; background: #38bdf8; box-shadow: 0 0 10px rgba(0,0,0,0.6); pointer-events: none; }
+    .curtain-slider-row { display: flex; align-items: center; gap: 10px; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .curtain-slider-row input[type=range] { flex: 1; min-width: 120px; height: auto; padding: 0; accent-color: var(--opl-accent); }
     .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin-top: 12px; }
     figure { margin: 0; border: 1px solid var(--opl-border); border-radius: 10px; padding: 10px; background: #101216; color: #e5e7eb; }
     figure img { width: 100%; height: 170px; object-fit: contain; border-radius: 6px; background: #08090c; display: block; }
     figcaption { font-size: 12px; margin-top: 8px; display: flex; justify-content: space-between; gap: 6px; }
+    @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; } }
   </style>
 </head>
 <body data-opl-family="opl-apps">
@@ -108,6 +123,25 @@ WORKBENCH_HTML = """<!doctype html>
         <input id="result-path" type="text" placeholder="输入修复目录或 result.json 路径检视各阶段产物与 SHA-256 指纹…" />
         <button type="button" class="btn btn-accent" id="inspect-btn">加载阶段对照</button>
       </div>
+      <div id="curtain-panel" class="curtain-panel" hidden>
+        <div class="curtain-controls">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span>左底图：</span><select id="curtain-left-sel" aria-label="选择修复前阶段"></select>
+            <span>右叠层：</span><select id="curtain-right-sel" aria-label="选择修复后阶段"></select>
+          </div>
+          <button type="button" class="btn" id="curtain-zoom-btn" aria-pressed="false">2× 暗房放大</button>
+        </div>
+        <div id="curtain-stage" class="curtain-stage">
+          <img id="curtain-before-img" alt="前序阶段底图" />
+          <img id="curtain-after-img" class="curtain-after" alt="修复后阶段叠层" />
+          <div id="curtain-line" class="curtain-line" aria-hidden="true"></div>
+        </div>
+        <div class="curtain-slider-row">
+          <span>前后拉帘对照</span>
+          <input id="curtain-range" type="range" min="0" max="100" value="50" aria-label="前后拉帘位置" />
+          <span id="curtain-pct">50%</span>
+        </div>
+      </div>
       <div id="stages" class="grid"></div>
     </section>
   </div>
@@ -132,9 +166,46 @@ WORKBENCH_HTML = """<!doctype html>
         if (txt) { try { return JSON.parse(txt); } catch (_) {} }
         return res;
       }
+      let stagePreviews = [];
+      let curtainPos = 50;
+      function syncCurtain() {
+        const panel = $("curtain-panel");
+        if (stagePreviews.length < 2) { panel.hidden = true; return; }
+        panel.hidden = false;
+        const li = Number($("curtain-left-sel").value) || 0;
+        const ri = Number($("curtain-right-sel").value) || (stagePreviews.length - 1);
+        $("curtain-before-img").src = (stagePreviews[li] || stagePreviews[0]).uri;
+        $("curtain-after-img").src = (stagePreviews[ri] || stagePreviews[stagePreviews.length - 1]).uri;
+        $("curtain-after-img").style.clipPath = "inset(0 0 0 " + curtainPos + "%)";
+        $("curtain-line").style.left = curtainPos + "%";
+        $("curtain-range").value = String(curtainPos);
+        $("curtain-pct").textContent = Math.round(curtainPos) + "%";
+      }
+      $("curtain-range").addEventListener("input", (e) => { curtainPos = Number(e.target.value); syncCurtain(); });
+      $("curtain-left-sel").addEventListener("change", syncCurtain);
+      $("curtain-right-sel").addEventListener("change", syncCurtain);
+      $("curtain-zoom-btn").addEventListener("click", () => {
+        const z = $("curtain-stage").classList.toggle("is-zoomed");
+        $("curtain-zoom-btn").setAttribute("aria-pressed", z ? "true" : "false");
+      });
+      (() => {
+        const st = $("curtain-stage");
+        let drag = false;
+        const move = (ev) => {
+          if (st.classList.contains("is-zoomed")) return;
+          const r = st.getBoundingClientRect();
+          if (!r.width) return;
+          curtainPos = Math.max(0, Math.min(100, ((ev.clientX - r.left) / r.width) * 100));
+          syncCurtain();
+        };
+        st.addEventListener("pointerdown", (ev) => { drag = true; move(ev); });
+        st.addEventListener("pointermove", (ev) => { if (drag) move(ev); });
+        window.addEventListener("pointerup", () => { drag = false; });
+      })();
       function renderRun(run) {
         if (!run || !Array.isArray(run.items)) return;
         const cards = [];
+        stagePreviews = [];
         for (const item of run.items) {
           for (const art of (item.artifacts || [])) {
             const fig = document.createElement("figure");
@@ -144,6 +215,7 @@ WORKBENCH_HTML = """<!doctype html>
               img.src = art.preview_data_uri;
               img.alt = stageLabel;
               fig.appendChild(img);
+              stagePreviews.push({ label: stageLabel, uri: art.preview_data_uri });
             }
             const cap = document.createElement("figcaption");
             const left = document.createElement("span");
@@ -156,7 +228,22 @@ WORKBENCH_HTML = """<!doctype html>
           }
         }
         $("stages").replaceChildren(...cards);
-        $("summary").textContent = cards.length ? ("已加载 " + cards.length + " 项修复阶段产物（暗房中性底色对照）。") : "未发现可预览阶段图像。";
+        if (stagePreviews.length >= 2) {
+          const fillSel = (sel, defIdx) => {
+            sel.replaceChildren();
+            stagePreviews.forEach((s, idx) => {
+              const o = document.createElement("option");
+              o.value = String(idx);
+              o.textContent = s.label;
+              sel.appendChild(o);
+            });
+            sel.value = String(defIdx);
+          };
+          fillSel($("curtain-left-sel"), 0);
+          fillSel($("curtain-right-sel"), stagePreviews.length - 1);
+        }
+        syncCurtain();
+        $("summary").textContent = cards.length ? ("已加载 " + cards.length + " 项修复阶段产物（支持上方前后拉帘暗房对照）。") : "未发现可预览阶段图像。";
       }
       function renderPayload(data) {
         if (!data || typeof data !== "object") return;
