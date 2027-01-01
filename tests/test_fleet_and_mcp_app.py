@@ -534,3 +534,38 @@ def test_legacy_runner_warnings_contract() -> None:
     for runner_file in ("restore_runner.py", "colorize_runner.py"):
         src_txt = (repo_root / runner_file).read_text(encoding="utf-8")
         assert f'emit_legacy_runner_direct_gpu_warning("{runner_file}")' in src_txt
+
+
+def test_gateway_proxy_origin_rejects_prefix_confusion_and_review_handles_symlink_ws(tmp_path: Path) -> None:
+    from agent_old_photo.results import review_result, write_result
+
+    assert fleet_backend._is_same_gateway_origin(
+        "http://127.0.0.1:18945/v1/cap/photo.restore",
+        "http://127.0.0.1:18945",
+    )
+    assert not fleet_backend._is_same_gateway_origin(
+        "http://127.0.0.1:18945.evil.example/v1/cap/photo.restore",
+        "http://127.0.0.1:18945",
+    )
+    assert not fleet_backend._is_same_gateway_origin(
+        "http://127.0.0.1:18945@evil.example/v1/cap/photo.restore",
+        "http://127.0.0.1:18945",
+    )
+
+    real_ws = tmp_path / "real_ws"
+    real_ws.mkdir()
+    link_ws = tmp_path / "link_ws"
+    link_ws.symlink_to(real_ws)
+    run_dir = real_ws / "run1"
+    run_dir.mkdir()
+    art = run_dir / "out.png"
+    art.write_bytes(b"\x89PNG\r\n\x1a\ndata")
+    from agent_old_photo.results import artifact_record
+    doc = {
+        "run_id": "r1",
+        "result_path": str(run_dir / "result.json"),
+        "items": [{"id": "item1", "status": "success", "artifacts": [artifact_record(art, "restored")]}],
+        "revision": "rev-test",
+    }
+    reviewed = review_result(doc, workspace_root=link_ws)
+    assert reviewed["state"] == "ready"

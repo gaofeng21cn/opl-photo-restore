@@ -95,12 +95,13 @@ def read_result(selected: Path, expected_revision: str | None = None) -> dict:
 
 
 def review_result(value: dict, workspace_root: Path | None = None) -> dict:
+    canonical_root = workspace_root.resolve() if workspace_root is not None else None
     items = []
     for item in value["items"]:
         artifacts = []
         for artifact in item["artifacts"]:
             path = Path(artifact["artifact_ref"])
-            if workspace_root and not path.resolve().is_relative_to(workspace_root):
+            if canonical_root and not path.resolve().is_relative_to(canonical_root):
                 raise ValueError("Artifact is outside the selected workspace")
             freshness = "missing" if not path.is_file() else "current" if file_digest(path) == artifact["revision"] else "changed"
             artifacts.append({**artifact, "title": artifact["stage"], "freshness": freshness,

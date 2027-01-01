@@ -181,6 +181,28 @@ def emit_legacy_runner_direct_gpu_warning(
     return True
 
 
+def _is_same_gateway_origin(candidate_url: str, gateway_url: str) -> bool:
+    cand = urllib.parse.urlsplit(candidate_url)
+    gw = urllib.parse.urlsplit(gateway_url)
+    if not cand.scheme or not cand.hostname or not gw.scheme or not gw.hostname:
+        return False
+    if cand.username is not None or cand.password is not None:
+        return False
+    if gw.username is not None or gw.password is not None:
+        return False
+    try:
+        cand_port = cand.port if cand.port is not None else (443 if cand.scheme.lower() == "https" else 80 if cand.scheme.lower() == "http" else None)
+        gw_port = gw.port if gw.port is not None else (443 if gw.scheme.lower() == "https" else 80 if gw.scheme.lower() == "http" else None)
+    except ValueError:
+        return False
+    return (
+        cand.scheme.lower() == gw.scheme.lower()
+        and cand.hostname.lower() == gw.hostname.lower()
+        and cand_port == gw_port
+        and (cand.path == "" or cand.path.startswith("/"))
+    )
+
+
 def acquire_photo_restore_capability(
     task_id: str,
     *,
@@ -227,7 +249,7 @@ def acquire_photo_restore_capability(
             raise RuntimeError("OPL Fleet gateway did not return a valid GPU lease; refusing unleased shared execution.")
         proxy_url = _proxy_endpoint_for_capability(gw, capability)
         raw_proxy = str(payload.get("gateway_proxy_url") or "").strip().rstrip("/")
-        if raw_proxy.startswith(gw):
+        if raw_proxy and _is_same_gateway_origin(raw_proxy, gw):
             proxy_url = raw_proxy
         node_id = str(payload.get("node_id") or (lease_obj or {}).get("node_id") or "")
         logical_node_id = str(payload.get("logical_node_id") or (lease_obj or {}).get("logical_node_id") or node_id)
@@ -830,6 +852,9 @@ def _default_fleet_edit_transport(
     node_id: str | None = None,
     timeout_sec: float = 600.0,
 ) -> bytes:
+    parsed_ep = urllib.parse.urlsplit(endpoint)
+    if parsed_ep.scheme.lower() not in ("http", "https") or not parsed_ep.hostname or parsed_ep.username is not None or parsed_ep.password is not None:
+        raise ValueError(f"Invalid Fleet gateway endpoint URL: {endpoint!r}")
     payload = json.dumps({
         "profile": profile,
         "prompt": prompt,
