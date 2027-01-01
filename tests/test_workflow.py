@@ -291,6 +291,13 @@ class WorkflowTests(unittest.TestCase):
         image_path = input_root / "album" / "scan 01.jpeg"
         relative_dir = build_batch_item_relative_dir(input_root, image_path)
         self.assertEqual(relative_dir, Path("album/scan 01__jpeg"))
+        # Case-variant extensions must stay distinct on both case-sensitive and case-insensitive filesystems.
+        lower = build_batch_item_relative_dir(input_root, input_root / "photo.png")
+        upper = build_batch_item_relative_dir(input_root, input_root / "photo.PNG")
+        mixed = build_batch_item_relative_dir(input_root, input_root / "photo.Png")
+        self.assertEqual(lower, Path("photo__png"))
+        self.assertNotEqual(str(lower).lower(), str(upper).lower())
+        self.assertNotEqual(str(upper).lower(), str(mixed).lower())
 
     def test_build_batch_export_stage_names_defaults_to_most_human_friendly_outputs(self):
         self.assertEqual(build_batch_export_stage_names("extract_restore"), ("final_restore",))

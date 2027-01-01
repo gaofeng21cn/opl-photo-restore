@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import shutil
 
@@ -96,7 +97,16 @@ def build_batch_item_relative_dir(input_root: Path, image_path: Path) -> Path:
         relative = image_path.relative_to(input_root)
     except ValueError as exc:
         raise ValueError(f"输入图片不在批量输入目录下: {image_path}") from exc
-    extension_token = relative.suffix.lower().lstrip(".") or "img"
+    raw_ext = relative.suffix.lstrip(".")
+    low_ext = raw_ext.lower()
+    if not raw_ext:
+        extension_token = "img"
+    elif raw_ext == low_ext:
+        extension_token = low_ext
+    else:
+        # Disambiguate uppercase extension variants so case-sensitive (ext4) and case-insensitive (APFS) outputs never collide.
+        digest = hashlib.sha256(raw_ext.encode("utf-8")).hexdigest()[:8]
+        extension_token = f"{low_ext}_{digest}"
     relative_without_suffix = relative.with_suffix("")
     return relative_without_suffix.parent / f"{relative_without_suffix.name}__{extension_token}"
 
