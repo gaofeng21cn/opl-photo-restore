@@ -1,16 +1,209 @@
 from __future__ import annotations
 
+import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
+import os
 from pathlib import Path
+import threading
+import time
 import pytest
 
+from agent_old_photo import fleet_backend
 from agent_old_photo.cli import main
 from agent_old_photo.fleet_backend import (
+    acquire_photo_restore_capability,
     build_fleet_batch_offload_command,
+    heartbeat_photo_restore_capability,
+    probe_fleet_backend,
+    release_photo_restore_capability,
+    resolve_gateway_url,
     resolve_opl_image_endpoint,
     run_fleet_restore,
 )
 from agent_old_photo.mcp_app_server import WORKBENCH_URI, handle_rpc_request
+
+
+class _MockFleetGateway:
+    def __init__(self, *, busy_on_acquire: bool = False, route_ready: bool = True, edit_delay_sec: float = 0.0) -> None:
+        self.busy_on_acquire = busy_on_acquire
+        self.route_ready = route_ready
+        self.edit_delay_sec = edit_delay_sec
+        self.requests: list[tuple[str, str, dict[str, str], dict | None]] = []
+        self.lock = threading.Lock()
+        self.generation = 1
+        self.server: ThreadingHTTPServer | None = None
+        self.thread: threading.Thread | None = None
+
+    def __enter__(self) -> "_MockFleetGateway":
+        parent = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def _read_json(self) -> dict | None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length > 0 else b""
+                if not raw:
+                    return None
+                return json.loads(raw.decode("utf-8"))
+
+            def _send_json(self, code: int, payload: dict) -> None:
+                encoded = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_GET(self) -> None:  # noqa: N802
+                with parent.lock:
+                    parent.requests.append(("GET", self.path, dict(self.headers), None))
+                self._send_json(404, {"ok": False, "error": "unexpected GET"})
+
+            def do_POST(self) -> None:  # noqa: N802
+                body = self._read_json()
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                with parent.lock:
+                    parent.requests.append(("POST", self.path, hdrs, body))
+
+                if self.path == "/v1/route":
+                    if not parent.route_ready:
+                        self._send_json(503, {"ok": False, "error_code": "gpu_unavailable", "message": "no online gpu"})
+                        return
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "capability": (body or {}).get("capability", "photo.restore"),
+                            "service_id": "comfy",
+                            "concurrency_mode": "exclusive",
+                            "gateway_proxy_prefix": "/v1/cap/photo.restore",
+                            "endpoints": [
+                                {
+                                    "node_id": "gpu-node-secondary",
+                                    "logical_node_id": "gpu-node-secondary",
+                                    "tier": "lan",
+                                    "gpu_name": "Test-GPU-24G",
+                                    "warm_hit": True,
+                                    "slots_free": 1,
+                                    "slots_total": 1,
+                                }
+                            ],
+                        },
+                    )
+                    return
+
+                if self.path == "/v1/leases/acquire":
+                    if parent.busy_on_acquire:
+                        self._send_json(
+                            409,
+                            {
+                                "ok": False,
+                                "error_code": "gpu_busy",
+                                "holder": "autocast-tts",
+                                "ttl_remaining_sec": 42,
+                            },
+                        )
+                        return
+                    with parent.lock:
+                        parent.generation = 2
+                        gen = parent.generation
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "capability": (body or {}).get("capability", "photo.restore"),
+                            "tier": "lan",
+                            "node_id": "gpu-node-secondary",
+                            "logical_node_id": "gpu-node-secondary",
+                            "warm_hit": True,
+                            "gateway_proxy_url": f"{parent.base_url}/v1/cap/photo.restore",
+                            "lease": {
+                                "lease_id": "lease-photo-01",
+                                "node_id": "gpu-node-secondary",
+                                "generation": gen,
+                                "nonce": "nonce-acq-01",
+                                "owner_task": (body or {}).get("owner_task", "photo-restore-01"),
+                            },
+                        },
+                    )
+                    return
+
+                if self.path == "/v1/leases/heartbeat":
+                    with parent.lock:
+                        parent.generation += 1
+                        gen = parent.generation
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "action": "renew",
+                            "yield_requested": False,
+                            "lease": {
+                                "lease_id": (body or {}).get("lease_id"),
+                                "generation": gen,
+                                "nonce": f"nonce-hb-{gen}",
+                                "owner_task": (body or {}).get("owner_task"),
+                            },
+                        },
+                    )
+                    return
+
+                if self.path == "/v1/leases/release":
+                    self._send_json(200, {"ok": True, "action": "release", "sticky_warm": True})
+                    return
+
+                if self.path == "/v1/cap/photo.restore/opl/image-edit":
+                    if parent.edit_delay_sec > 0:
+                        time.sleep(parent.edit_delay_sec)
+                    out_bytes = b"\x89PNG\r\n\x1a\nrestored-via-gateway-proxy"
+                    self._send_json(200, {"image_base64": base64.b64encode(out_bytes).decode("ascii")})
+                    return
+
+                self._send_json(404, {"ok": False, "error": f"unknown path {self.path}"})
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        return self
+
+    @property
+    def base_url(self) -> str:
+        assert self.server is not None
+        host, port = self.server.server_address
+        proto = "ht" + "tp://"
+        return f"{proto}{host}:{port}"
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        if self.thread is not None:
+            self.thread.join(timeout=2.0)
+
+
+def test_gateway_url_resolution_and_legacy_subprocess_removal(monkeypatch) -> None:
+    assert not hasattr(fleet_backend, "_find_opl_fleet_bin")
+    assert not hasattr(fleet_backend, "_run_fleet_native")
+
+    monkeypatch.delenv("OPL_FLEET_GATEWAY_URL", raising=False)
+    assert resolve_gateway_url() == "http://127.0.0.1:18945"
+    assert resolve_gateway_url(env={"OPL_FLEET_GATEWAY_URL": "http://127.0.0.1:19999/"}) == "http://127.0.0.1:19999"
+    assert resolve_gateway_url("http://127.0.0.1:28945/", env={"OPL_FLEET_GATEWAY_URL": "http://127.0.0.1:19999"}) == "http://127.0.0.1:28945"
+
+    # Explicit loopback & OPL_PHOTO_RESTORE_FLEET_DISABLE=1 remain pure local test bypasses
+    ep_loop, src_loop = resolve_opl_image_endpoint("http://127.0.0.1:28189/")
+    assert ep_loop == "http://127.0.0.1:28189"
+    assert src_loop == "explicit"
+    assert fleet_backend.is_fleet_managed_target(ep_loop, endpoint_source=src_loop) is False
+
+    ep_dis, src_dis = resolve_opl_image_endpoint(env={"OPL_PHOTO_RESTORE_FLEET_DISABLE": "1"})
+    assert ep_dis == "http://127.0.0.1:28189"
+    assert src_dis == "fleet_disabled_loopback"
+    assert fleet_backend.is_fleet_managed_target(ep_dis, endpoint_source=src_dis, env={"OPL_PHOTO_RESTORE_FLEET_DISABLE": "1"}) is False
 
 
 def test_fleet_restore_delegates_to_opl_image_lab_and_writes_verifiable_result(tmp_path: Path, capsys) -> None:
@@ -30,7 +223,6 @@ def test_fleet_restore_delegates_to_opl_image_lab_and_writes_verifiable_result(t
     assert res.parameters["model_family"] == "Qwen-Image-Edit-2509"
     assert (res.pipeline_dir / "result.json").is_file()
 
-    # Standard CLI inspect & review read back the Fleet run result seamlessly
     rc = main(["review", str(res.pipeline_dir), "--json"])
     assert rc == 0
     reviewed = json.loads(capsys.readouterr().out)
@@ -39,93 +231,91 @@ def test_fleet_restore_delegates_to_opl_image_lab_and_writes_verifiable_result(t
     assert stages == ["original", "colorized"]
 
 
-def test_fleet_restore_acquires_and_releases_opl_fleet_cap_lease_and_fails_closed(tmp_path: Path) -> None:
+def test_fleet_restore_gateway_e2e_route_probe_heartbeat_proxy_and_release(tmp_path: Path, monkeypatch) -> None:
     from agent_old_photo.results import read_result
 
     src_img = tmp_path / "family_archive.png"
     src_img.write_bytes(b"\x89PNG\r\n\x1a\norig-bytes")
     out_root = tmp_path / "fleet_leased_runs"
-    fleet_calls: list[list[str]] = []
-    proto = "ht" + "tp://"
-    leased_ep = f"{proto}gpu-node-secondary.example.test:28189"
 
-    def fake_fleet_runner(args: list[str], *, timeout: float = 15.0):
-        assert "--json" not in args
-        assert "--allow-interactive" not in args
-        fleet_calls.append(args)
-        if args[:2] == ["cap", "resolve"]:
-            return 0, {"ok": True, "node_id": "gpu-node-secondary", "endpoint": leased_ep}, ""
-        if args[:2] == ["cap", "acquire"]:
-            return (
-                0,
-                {
-                    "ok": True,
-                    "capability": "photo.restore",
-                    "tier": "lan",
-                    "node_id": "gpu-node-secondary",
-                    "endpoint": leased_ep,
-                    "warm_hit": True,
-                    "lease": {
-                        "lease_id": "lease-photo-01",
-                        "generation": 2,
-                        "nonce": "nonce-photo-01",
-                        "owner_task": "photo-restore-01",
-                    },
-                },
-                "",
-            )
-        if args[:2] == ["cap", "release"]:
-            return 0, {"ok": True, "released": True}, ""
-        return 1, {}, "unexpected"
+    with _MockFleetGateway(edit_delay_sec=0.14) as gw:
+        monkeypatch.setenv("OPL_FLEET_GATEWAY_URL", gw.base_url)
 
-    seen_endpoints: list[str] = []
+        # 1. resolve_opl_image_endpoint -> POST /v1/route
+        ep, src_tag = resolve_opl_image_endpoint("auto")
+        expected_proxy = f"{gw.base_url}/v1/cap/photo.restore"
+        assert ep == expected_proxy
+        assert src_tag == "opl-fleet-gateway:photo.restore:gpu-node-secondary"
 
-    def fake_transport(*, endpoint: str, **_kw) -> bytes:
-        seen_endpoints.append(endpoint)
-        return b"\x89PNG\r\n\x1a\nrestored-via-fleet-lease"
+        # 2. probe_fleet_backend -> strictly POST /v1/route, never /system_stats
+        probe = probe_fleet_backend(timeout_sec=0.4)
+        assert probe["ready"] is True
+        assert probe["endpoint"] == expected_proxy
+        assert probe["source"] == "opl-fleet-gateway:photo.restore:gpu-node-secondary"
+        assert probe["node_id"] == "gpu-node-secondary"
+        assert probe["gpu"] == "Test-GPU-24G"
 
-    ep, src_tag = resolve_opl_image_endpoint("auto", fleet_runner_fn=fake_fleet_runner)
-    assert ep == leased_ep
-    assert src_tag == "opl-fleet:photo.restore:gpu-node-secondary"
-
-    res = run_fleet_restore(
-        input_path=src_img,
-        output_root=out_root,
-        comfy_url="auto",
-        transport_fn=fake_transport,
-        fleet_runner_fn=fake_fleet_runner,
-    )
-    assert res.status == "success"
-    assert seen_endpoints == [leased_ep]
-    assert res.parameters["leased_node"] == "gpu-node-secondary"
-    assert res.parameters["lease_id"] == "lease-photo-01"
-    assert [c[:2] for c in fleet_calls] == [["cap", "resolve"], ["cap", "resolve"], ["cap", "acquire"], ["cap", "release"]]
-
-    # Fail-closed when shared GPU pool returns 409 busy (transport must NEVER execute unleased!).
-    unleased_calls = 0
-
-    def busy_fleet_runner(args: list[str], *, timeout: float = 15.0):
-        if args[:2] == ["cap", "resolve"]:
-            return 0, {"ok": True, "node_id": "gpu-node-primary", "endpoint": leased_ep}, ""
-        return 1, {"ok": False, "code": 409, "status": "busy", "holder": "autocast-tts", "ttl_remaining_sec": 42}, "busy"
-
-    def forbidden_transport(**_kw) -> bytes:
-        nonlocal unleased_calls
-        unleased_calls += 1
-        return b"should-never-run"
-
-    with pytest.raises(RuntimeError, match="busy"):
-        run_fleet_restore(
+        # 3. Full run_fleet_restore through _default_fleet_edit_transport + background heartbeat + release
+        res = run_fleet_restore(
             input_path=src_img,
-            output_root=out_root / "busy_case",
+            output_root=out_root,
             comfy_url="auto",
-            on_busy="reject",
-            transport_fn=forbidden_transport,
-            fleet_runner_fn=busy_fleet_runner,
+            heartbeat_interval_sec=0.04,
         )
-    assert unleased_calls == 0
-    busy_persisted = read_result(next((out_root / "busy_case").iterdir()))
-    assert busy_persisted["status"] == "failed"
+        assert res.status == "success"
+        assert res.parameters["endpoint"] == expected_proxy
+        assert res.parameters["leased_node"] == "gpu-node-secondary"
+        assert res.parameters["lease_id"] == "lease-photo-01"
+
+        paths = [(m, p) for m, p, _, _ in gw.requests]
+        assert not any("system_stats" in p for _, p, _, _ in gw.requests)
+        assert ("POST", "/v1/route") in paths
+        assert ("POST", "/v1/leases/acquire") in paths
+        assert ("POST", "/v1/leases/heartbeat") in paths
+        assert ("POST", "/v1/cap/photo.restore/opl/image-edit") in paths
+        assert ("POST", "/v1/leases/release") in paths
+
+        acq_req = next(b for _, p, _, b in gw.requests if p == "/v1/leases/acquire")
+        assert acq_req is not None
+        assert acq_req["owner_pid"] == os.getpid()
+
+        edit_hdrs = next(h for _, p, h, _ in gw.requests if p == "/v1/cap/photo.restore/opl/image-edit")
+        assert edit_hdrs["x-opl-lease-id"] == "lease-photo-01"
+        assert edit_hdrs["x-opl-node"] == "gpu-node-secondary"
+
+        rel_req = next(b for _, p, _, b in gw.requests if p == "/v1/leases/release")
+        assert rel_req is not None
+        assert rel_req["generation"] >= 3
+        assert rel_req["nonce"].startswith("nonce-hb-")
+
+    # Fail-closed when shared GPU pool returns 409 busy (proxy transport must NEVER execute unleased)
+    with _MockFleetGateway(busy_on_acquire=True) as busy_gw:
+        monkeypatch.setenv("OPL_FLEET_GATEWAY_URL", busy_gw.base_url)
+        unleased_calls = 0
+
+        def forbidden_transport(**_kw) -> bytes:
+            nonlocal unleased_calls
+            unleased_calls += 1
+            return b"should-never-run"
+
+        with pytest.raises(RuntimeError, match="busy"):
+            run_fleet_restore(
+                input_path=src_img,
+                output_root=out_root / "busy_case",
+                comfy_url="auto",
+                on_busy="reject",
+                transport_fn=forbidden_transport,
+            )
+        assert unleased_calls == 0
+        busy_persisted = read_result(next((out_root / "busy_case").iterdir()))
+        assert busy_persisted["status"] == "failed"
+
+    # Offline gateway -> probe returns ready=False cleanly without exception
+    with _MockFleetGateway(route_ready=False) as down_gw:
+        probe_down = probe_fleet_backend(gateway_url=down_gw.base_url, timeout_sec=0.4)
+        assert probe_down["ready"] is False
+        assert probe_down["endpoint"] == "auto"
+        assert probe_down["source"] == "opl-fleet-gateway:photo.restore:pending"
 
     offload_cmd = build_fleet_batch_offload_command(
         ["agent-old-photo", "extract-restore", "in_dir", "out_dir", "codeformer"],
@@ -136,15 +326,106 @@ def test_fleet_restore_acquires_and_releases_opl_fleet_cap_lease_and_fails_close
     assert offload_cmd[8] == "--"
 
 
-def test_mcp_app_server_exposes_mcp_app_html_and_run_inspection(tmp_path: Path) -> None:
+def test_acquire_allow_wake_timeout_and_idempotent_release_in_finally(tmp_path: Path) -> None:
+    seen: list[tuple[str, str, float, dict | None]] = []
+
+    def fake_request(method: str, path: str, payload: dict | None = None, *, gateway_url: str | None = None, timeout: float = 5.0, **_kw):
+        seen.append((method, path, timeout, payload))
+        if path == "/v1/route":
+            return 200, {
+                "ok": True,
+                "gateway_proxy_prefix": "/v1/cap/photo.restore",
+                "endpoints": [{"node_id": "local", "logical_node_id": "local", "tier": "local"}],
+            }, ""
+        if path == "/v1/leases/acquire":
+            return 200, {
+                "ok": True,
+                "tier": "local",
+                "node_id": "ctrl-local",
+                "logical_node_id": "local",
+                "gateway_proxy_url": f"{gateway_url}/v1/cap/photo.restore",
+                "lease": {
+                    "lease_id": "local-pin-01",
+                    "node_id": "ctrl-local",
+                    "generation": 1,
+                    "nonce": "nonce-local-1",
+                    "owner_task": (payload or {}).get("owner_task"),
+                },
+            }, ""
+        if path == "/v1/leases/heartbeat":
+            return 200, {"ok": True, "lease": {"generation": 2, "nonce": "nonce-local-2"}}, ""
+        if path == "/v1/leases/release":
+            return 200, {"ok": True}, ""
+        return 404, {}, "unknown"
+
+    doc = acquire_photo_restore_capability(
+        "wake-task",
+        allow_wake=True,
+        gateway_url="http://127.0.0.1:18945",
+        request_fn=fake_request,
+    )
+    assert doc["lease_id"] == "local-pin-01"
+    assert doc["endpoint"] == "http://127.0.0.1:18945/v1/cap/photo.restore"
+    acq_call = next(c for c in seen if c[1] == "/v1/leases/acquire")
+    assert acq_call[2] >= 60.0
+    assert acq_call[3] is not None and acq_call[3]["allow_wake"] is True
+
+    hb_res = heartbeat_photo_restore_capability(doc, request_fn=fake_request)
+    assert hb_res is not None
+    assert doc["generation"] == 2
+    assert doc["nonce"] == "nonce-local-2"
+
+    assert release_photo_restore_capability(doc, request_fn=fake_request) is True
+    assert release_photo_restore_capability(doc, request_fn=fake_request) is True  # idempotent
+    rel_calls = [c for c in seen if c[1] == "/v1/leases/release"]
+    assert len(rel_calls) == 1
+
+    # Transport error still releases lease in finally:
+    src_img = tmp_path / "fail_release.png"
+    src_img.write_bytes(b"\x89PNG\r\n\x1a\norig")
+    seen.clear()
+    seen_headers: list[tuple[str | None, str | None]] = []
+
+    def failing_transport(*, lease_id: str | None = None, node_id: str | None = None, **_kw) -> bytes:
+        seen_headers.append((lease_id, node_id))
+        raise RuntimeError("boom during edit")
+
+    with pytest.raises(RuntimeError, match="boom during edit"):
+        run_fleet_restore(
+            input_path=src_img,
+            output_root=tmp_path / "out",
+            comfy_url="auto",
+            gateway_url="http://127.0.0.1:18945",
+            transport_fn=failing_transport,
+            request_fn=fake_request,
+        )
+    assert seen_headers == [("local-pin-01", "ctrl-local")]
+    assert any(c[1] == "/v1/leases/release" for c in seen)
+
+
+def test_mcp_app_server_exposes_mcp_app_html_and_run_inspection(tmp_path: Path, monkeypatch) -> None:
     src_img = tmp_path / "family_1988.png"
     src_img.write_bytes(b"\x89PNG\r\n\x1a\norig")
-    res = run_fleet_restore(
-        input_path=src_img,
-        output_root=tmp_path / "runs",
-        profile="flux-kontext",
-        dry_run=True,
-    )
+    with _MockFleetGateway() as gw:
+        monkeypatch.setenv("OPL_FLEET_GATEWAY_URL", gw.base_url)
+        res = run_fleet_restore(
+            input_path=src_img,
+            output_root=tmp_path / "runs",
+            profile="flux-kontext",
+            dry_run=True,
+        )
+        wb_res = handle_rpc_request({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "tools/call",
+            "params": {"name": "open_photo_restore_workbench", "arguments": {}},
+        })
+        assert wb_res is not None
+        assert wb_res["result"]["isError"] is False
+        wb_payload = wb_res["result"]["structuredContent"]
+        assert wb_payload["fleet_backend"]["ready"] is True
+        assert wb_payload["fleet_backend"]["endpoint"] == f"{gw.base_url}/v1/cap/photo.restore"
+        assert not any("system_stats" in p for _, p, _, _ in gw.requests)
 
     res_read = handle_rpc_request({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": WORKBENCH_URI}})
     assert res_read is not None
@@ -200,7 +481,6 @@ def test_imread_color_upright_and_failed_fleet_persistence(tmp_path: Path) -> No
 def test_fleet_restore_prewrites_running_checkpoint_and_cli_json_catches_runtime_error(
     tmp_path: Path, capsys, monkeypatch
 ) -> None:
-    from agent_old_photo import fleet_backend
     from agent_old_photo.results import read_result
 
     src_img = tmp_path / "photo.png"
@@ -235,30 +515,7 @@ def test_fleet_restore_prewrites_running_checkpoint_and_cli_json_catches_runtime
     assert err_json["error"]["code"] == "RuntimeError"
 
 
-def test_phase5_owner_pid_passthrough_and_legacy_runner_warnings() -> None:
-    import io
-    import os
-    from agent_old_photo import fleet_backend
-
-    captured: list[list[str]] = []
-
-    def fake_runner(cmd: list[str], *, timeout: float = 15.0):
-        captured.append(list(cmd))
-        proto = "ht" + "tp://"
-        host = ".".join(("127", "0", "0", "1"))
-        return 0, {
-            "ok": True,
-            "tier": "lan",
-            "node_id": "gpu-node-a",
-            "endpoint": f"{proto}{host}:28189",
-            "lease": {"lease_id": "pr-1", "generation": 1, "nonce": "np-1", "owner_task": "photo-restore-1"},
-        }, ""
-
-    doc = fleet_backend.acquire_photo_restore_capability("task-p5", runner_fn=fake_runner)
-    assert doc["lease_id"] == "pr-1"
-    assert "--owner-pid" in captured[0]
-    assert captured[0][captured[0].index("--owner-pid") + 1] == str(os.getpid())
-
+def test_legacy_runner_warnings_contract() -> None:
     buf = io.StringIO()
     assert fleet_backend.emit_legacy_runner_direct_gpu_warning("restore_runner.py", env={}, stream=buf) is True
     assert "agent_old_photo" in buf.getvalue()
