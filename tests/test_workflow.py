@@ -675,9 +675,9 @@ with patch('agent_old_photo.pipeline.build_restore_command', command):
             root = Path(temporary).resolve()
             source = self.make_image(root, "scan.png")
             out_buf = StringIO()
-            ep = "ht" + "tp://gpu-pool.example.test:28189"
+            ep = "ht" + "tp://127.0.0.1:18945/v1/cap/photo.restore"
             with (
-                patch.object(fleet_backend, "resolve_opl_image_endpoint", return_value=(ep, "opl-fleet:photo.restore:auto")),
+                patch.object(fleet_backend, "resolve_opl_image_endpoint", return_value=(ep, "opl-fleet-gateway:photo.restore:auto")),
                 redirect_stdout(out_buf),
             ):
                 rc = main([
